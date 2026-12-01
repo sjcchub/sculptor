@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gesture Clay Sculptor</title>
+<style>
+  :root{--ink:#eef1f5;--mute:#9aa4b2;--panel:#161a20cc;--view:#4fd1c5;--sculpt:#f6ad55;color-scheme:dark}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;overflow:hidden;background:radial-gradient(circle at 50% 40%,#2a303a,#101318);color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+  #gl{position:fixed;z-index:1;inset:0;width:100%;height:100%;display:block}
+  .panel{position:fixed;z-index:3;background:var(--panel);backdrop-filter:blur(6px);border-radius:12px;padding:12px 14px;font-size:.88rem}
+  #top{left:14px;top:14px;max-width:320px;display:grid;gap:8px}
+  h1{margin:0;font-size:1.1rem}
+  #status{color:var(--mute)}
+  button{background:#4fd1c5;color:#04201d;border:0;border-radius:8px;padding:8px 14px;font:inherit;font-weight:600;cursor:pointer}
+  button.alt{background:#2b323d;color:var(--ink)}
+  button:focus-visible,input:focus-visible{outline:2px solid #fff;outline-offset:2px}
+  #guide{left:14px;bottom:14px;line-height:1.6}
+  #guide b.v{color:var(--view)} #guide b.s{color:var(--sculpt)}
+  #tools{left:50%;bottom:14px;transform:translateX(-50%);display:flex;gap:12px;align-items:center;flex-wrap:wrap;justify-content:center}
+  .sw{width:26px;height:26px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0}
+  .sw.on{border-color:#fff}
+  #hud{right:14px;top:14px;display:grid;gap:6px;min-width:220px}
+  #hud div{display:flex;gap:8px;align-items:center}
+  #hud i{width:10px;height:10px;border-radius:50%;display:inline-block}
+  #cam{position:fixed;right:14px;bottom:14px;width:240px;aspect-ratio:4/3;border-radius:10px;overflow:hidden;background:#000;z-index:2}
+  #cam.full{inset:0;width:100%;height:100%;aspect-ratio:auto;border-radius:0;z-index:0}
+  #cam video,#cam canvas{position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1);object-fit:cover}
+  #cursor{position:fixed;z-index:4;left:0;top:0;width:40px;height:40px;margin:-20px 0 0 -20px;border:3px solid var(--sculpt);border-radius:50%;pointer-events:none;display:none}
+  label{display:flex;gap:6px;align-items:center}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="cursor"></div>
+
+<div id="top" class="panel">
+  <h1>Gesture clay sculptor (AR)</h1>
+  <div id="status">Camera is off. Show both hands once it starts.</div>
+  <div><button id="start">Start camera</button> <button id="swap" class="alt">Swap hands</button></div>
+</div>
+
+<div id="hud" class="panel">
+  <div><i style="background:var(--view)"></i><span id="hudL">Left hand: not seen</span></div>
+  <div><i style="background:var(--sculpt)"></i><span id="hudR">Right hand: not seen</span></div>
+</div>
+
+<div id="guide" class="panel">
+  <b class="v">Left hand (view)</b><br>
+  Pinch and drag: rotate<br>
+  Open palm and drag: move<br>
+  Fist, hand up or down: zoom<br>
+  <b class="s">Right hand (sculpt)</b><br>
+  Point: hover cursor<br>
+  Pinch: pull out &nbsp; Fist: push in<br>
+  Open palm: smooth &nbsp; Peace: paint
+</div>
+
+<div id="tools" class="panel">
+  <span id="swatches" style="display:flex;gap:8px"></span>
+  <label>Brush <input id="brush" type="range" min="0.1" max="0.6" step="0.01" value="0.3"></label>
+  <button id="reset" class="alt">Reset clay</button><button id="arToggle" class="alt">AR view: on</button><button id="stl" class="alt">Export STL</button>
+</div>
+
+<div id="cam"><video id="video" playsinline muted></video><canvas id="ov" width="640" height="480"></canvas></div>
+
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from "three";
+import { mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const $ = id => document.getElementById(id);
+
+/* ---------- 3D scene ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: $("gl"), antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 50);
+camera.position.set(0, 1.1, 4); camera.lookAt(0, 0, 0);
+const hemi = new THREE.HemisphereLight(0xffffff, 0x445566, 1.1); scene.add(hemi);
+const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(3, 4, 5); scene.add(key);
+
+let geo = new THREE.IcosahedronGeometry(1, 5);
+geo.deleteAttribute("normal"); geo.deleteAttribute("uv");
+geo = mergeVertices(geo);
+geo.computeVertexNormals();
+const N = geo.attributes.position.count;
+const base = new THREE.Color("#c98f6b");
+const colArr = new Float32Array(N * 3);
+for (let i = 0; i < N; i++) base.toArray(colArr, i * 3);
+geo.setAttribute("color", new THREE.BufferAttribute(colArr, 3));
+const origPos = geo.attributes.position.array.slice();
+
+// neighbour lists for smoothing
+const nb = Array.from({ length: N }, () => new Set());
+const idx = geo.index.array;
+for (let i = 0; i < idx.length; i += 3) {
+  const a = idx[i], b = idx[i + 1], c = idx[i + 2];
+  nb[a].add(b).add(c); nb[b].add(a).add(c); nb[c].add(a).add(b);
+}
+const nbr = nb.map(s => Int32Array.from(s));
+
+const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.75, metalness: 0 }));
+scene.add(mesh);
+// soft contact shadow so the clay looks grounded in the real scene
+const sc = document.createElement("canvas"); sc.width = sc.height = 128;
+const sg = sc.getContext("2d"), grad = sg.createRadialGradient(64, 64, 0, 64, 64, 64);
+grad.addColorStop(0, "rgba(0,0,0,0.55)"); grad.addColorStop(1, "rgba(0,0,0,0)");
+sg.fillStyle = grad; sg.fillRect(0, 0, 128, 128);
+const shadow = new THREE.Mesh(new THREE.PlaneGeometry(2.8, 2.8), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(sc), transparent: true, depthWrite: false }));
+shadow.rotation.x = -Math.PI / 2; scene.add(shadow);
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+}
+addEventListener("resize", resize); resize();
+
+/* ---------- UI ---------- */
+const palette = ["#c98f6b", "#e05d5d", "#f6c453", "#5fbf7a", "#4f9de0", "#a37de0", "#f2f2f2"];
+let paint = new THREE.Color(palette[0]);
+palette.forEach((c, i) => {
+  const b = document.createElement("button");
+  b.className = "sw" + (i === 0 ? " on" : ""); b.style.background = c; b.setAttribute("aria-label", "Paint colour " + c);
+  b.onclick = () => { paint.set(c); document.querySelectorAll(".sw").forEach(s => s.classList.remove("on")); b.classList.add("on"); };
+  $("swatches").appendChild(b);
+});
+let ar = true;
+function toScreen(p) {
+  const W = innerWidth, H = innerHeight;
+  if (!ar) return { x: (1 - p.x) * W, y: p.y * H };
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480, s = Math.max(W / vw, H / vh), dw = vw * s, dh = vh * s;
+  return { x: (1 - p.x) * dw - (dw - W) / 2, y: p.y * dh - (dh - H) / 2 };
+}
+$("arToggle").onclick = () => { ar = !ar; $("cam").classList.toggle("full", ar); $("arToggle").textContent = "AR view: " + (ar ? "on" : "off"); };
+$("stl").onclick = () => {
+  const p = geo.attributes.position.array, ix = geo.index.array, nt = ix.length / 3;
+  const buf = new ArrayBuffer(84 + nt * 50), dv = new DataView(buf);
+  dv.setUint32(80, nt, true);
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), n = new THREE.Vector3();
+  let o = 84;
+  const w = (v, k) => { dv.setFloat32(o, v.x * k, true); dv.setFloat32(o + 4, v.y * k, true); dv.setFloat32(o + 8, v.z * k, true); o += 12; };
+  for (let t = 0; t < nt; t++) {
+    a.fromArray(p, ix[t * 3] * 3); b.fromArray(p, ix[t * 3 + 1] * 3); c.fromArray(p, ix[t * 3 + 2] * 3);
+    n.subVectors(b, a).cross(c.clone().sub(a)).normalize();
+    w(n, 1); w(a, 40); w(b, 40); w(c, 40); o += 2;
+  }
+  const l = document.createElement("a"); l.href = URL.createObjectURL(new Blob([buf], { type: "model/stl" }));
+  l.download = "clay-sculpture.stl"; l.click();
+};
+let swapHands = true; // MediaPipe labels assume a mirrored image; flip if hands feel reversed
+$("swap").onclick = () => { swapHands = !swapHands; $("status").textContent = "Hands swapped. Left/right roles reversed."; };
+$("reset").onclick = () => {
+  geo.attributes.position.array.set(origPos);
+  for (let i = 0; i < N; i++) base.toArray(colArr, i * 3);
+  geo.attributes.position.needsUpdate = geo.attributes.color.needsUpdate = true;
+  geo.computeVertexNormals();
+  mesh.rotation.set(0, 0, 0); mesh.position.set(0, 0, 0); mesh.scale.setScalar(1);
+};
+
+/* ---------- gestures ---------- */
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function classify(lm) {
+  const w = lm[0], size = dist(lm[0], lm[9]);
+  const up = (t, p) => dist(lm[t], w) > dist(lm[p], w) * 1.08;
+  const f = { i: up(8, 6), m: up(12, 10), r: up(16, 14), p: up(20, 18) };
+  if (dist(lm[4], lm[8]) / size < 0.3) return "pinch";
+  const n = f.i + f.m + f.r + f.p;
+  if (n === 4) return "open";
+  if (f.i && f.m && !f.r && !f.p) return "peace";
+  if (f.i && !f.m && !f.r && !f.p) return "point";
+  if (n === 0) return "fist";
+  return "other";
+}
+
+/* ---------- view hand (left) ---------- */
+let vPrev = null, vPrevG = null, vSm = null;
+function viewHand(lm, g) {
+  const raw = { x: 1 - lm[9].x, y: lm[9].y };
+  vSm = vSm ? { x: vSm.x + (raw.x - vSm.x) * 0.5, y: vSm.y + (raw.y - vSm.y) * 0.5 } : raw;
+  const visH = 2 * camera.position.z * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const visW = visH * camera.aspect;
+  if (vPrev && vPrevG === g) {
+    const dx = vSm.x - vPrev.x, dy = vSm.y - vPrev.y;
+    if (g === "pinch") { mesh.rotation.y += dx * 7; mesh.rotation.x += dy * 7; }
+    else if (g === "open") { mesh.position.x += dx * visW; mesh.position.y -= dy * visH; }
+    else if (g === "fist") { mesh.scale.multiplyScalar(Math.exp(-dy * 5)); mesh.scale.clampScalar(0.3, 3); }
+  }
+  vPrev = { ...vSm }; vPrevG = g;
+  return { pinch: "rotating", open: "moving", fist: "zooming" }[g] || "idle";
+}
+
+/* ---------- sculpt hand (right) ---------- */
+const ray = new THREE.Raycaster();
+const cursor = $("cursor");
+let cur = null;
+const modeInfo = {
+  pinch: ["Pull out", "#f6ad55"], fist: ["Push in", "#fc8181"], open: ["Smooth", "#68d391"],
+  peace: ["Paint", null], point: ["Hover", "#ffffff"]
+};
+function sculptHand(lm, g, dt) {
+  const useMid = g === "pinch", useMid2 = g === "fist" || g === "open";
+  const p = useMid ? { x: (lm[4].x + lm[8].x) / 2, y: (lm[4].y + lm[8].y) / 2 } : useMid2 ? lm[9] : lm[8];
+  const raw = toScreen(p);
+  cur = cur ? { x: cur.x + (raw.x - cur.x) * 0.5, y: cur.y + (raw.y - cur.y) * 0.5 } : raw;
+  cursor.style.display = "block";
+  cursor.style.left = cur.x + "px"; cursor.style.top = cur.y + "px";
+  const info = modeInfo[g];
+  cursor.style.borderColor = g === "peace" ? "#" + paint.getHexString() : info ? info[1] : "#888";
+
+  mesh.updateMatrixWorld();
+  ray.setFromCamera(new THREE.Vector2(cur.x / innerWidth * 2 - 1, -(cur.y / innerHeight) * 2 + 1), camera);
+  const hit = ray.intersectObject(mesh)[0];
+  if (!hit) return info ? info[0] + " (no contact)" : "idle";
+
+  // size cursor ring to the brush
+  const radius = +$("brush").value;
+  const a = hit.point.clone().project(camera), b = hit.point.clone().add(new THREE.Vector3(radius, 0, 0)).project(camera);
+  const px = Math.abs(b.x - a.x) * innerWidth;
+  cursor.style.width = cursor.style.height = Math.max(16, px) + "px";
+  cursor.style.margin = -Math.max(16, px) / 2 + "px 0 0 " + -Math.max(16, px) / 2 + "px";
+
+  if (g === "point" || g === "other") return "Hover";
+  const local = mesh.worldToLocal(hit.point.clone());
+  const r = radius / mesh.scale.x, r2 = r * r;
+  const pos = geo.attributes.position, col = geo.attributes.color, nor = geo.attributes.normal;
+  const pa = pos.array, ca = col.array, na = nor.array;
+  let changed = false;
+  for (let i = 0; i < N; i++) {
+    const x = pa[i * 3], y = pa[i * 3 + 1], z = pa[i * 3 + 2];
+    const dx = x - local.x, dy = y - local.y, dz = z - local.z;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > r2) continue;
+    const f = (1 - Math.sqrt(d2) / r) ** 2;
+    changed = true;
+    if (g === "pinch" || g === "fist") {
+      const s = (g === "pinch" ? 0.9 : -0.9) * dt * f;
+      let nx = x + na[i * 3] * s, ny = y + na[i * 3 + 1] * s, nz = z + na[i * 3 + 2] * s;
+      const len = Math.hypot(nx, ny, nz), k = Math.min(2.2, Math.max(0.3, len)) / len;
+      pa[i * 3] = nx * k; pa[i * 3 + 1] = ny * k; pa[i * 3 + 2] = nz * k;
+    } else if (g === "open") {
+      const ns = nbr[i]; let ax = 0, ay = 0, az = 0;
+      for (const j of ns) { ax += pa[j * 3]; ay += pa[j * 3 + 1]; az += pa[j * 3 + 2]; }
+      const m = Math.min(1, f * 10 * dt) / ns.length;
+      pa[i * 3] += ax * m - x * Math.min(1, f * 10 * dt);
+      pa[i * 3 + 1] += ay * m - y * Math.min(1, f * 10 * dt);
+      pa[i * 3 + 2] += az * m - z * Math.min(1, f * 10 * dt);
+    } else if (g === "peace") {
+      const t = Math.min(1, f * 8 * dt);
+      ca[i * 3] += (paint.r - ca[i * 3]) * t; ca[i * 3 + 1] += (paint.g - ca[i * 3 + 1]) * t; ca[i * 3 + 2] += (paint.b - ca[i * 3 + 2]) * t;
+    }
+  }
+  if (changed) {
+    if (g === "peace") col.needsUpdate = true;
+    else { pos.needsUpdate = true; geo.computeVertexNormals(); }
+  }
+  return info[0];
+}
+
+/* ---------- camera + tracking ---------- */
+const video = $("video"), ov = $("ov"), octx = ov.getContext("2d");
+let landmarker, running = false, lastT = -1, clock = performance.now();
+const links = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+// match the virtual lights to the real room's brightness and colour
+const lc = document.createElement("canvas"); lc.width = 16; lc.height = 12;
+const lx = lc.getContext("2d", { willReadFrequently: true }); let lf = 0;
+function estimateLight() {
+  if (++lf % 15) return;
+  lx.drawImage(video, 0, 0, 16, 12);
+  const d = lx.getImageData(0, 0, 16, 12).data; let r = 0, g = 0, b = 0;
+  for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; }
+  const n = d.length / 4 * 255; r /= n; g /= n; b /= n;
+  const lum = 0.3 * r + 0.59 * g + 0.11 * b, m = Math.max(r, g, b, 0.01);
+  hemi.intensity = 0.5 + lum * 1.4; key.intensity = 0.8 + lum * 2.4;
+  hemi.color.setRGB(0.6 + 0.4 * r / m, 0.6 + 0.4 * g / m, 0.6 + 0.4 * b / m); key.color.copy(hemi.color);
+}
+function track() {
+  if (running && video.currentTime !== lastT) {
+    lastT = video.currentTime;
+    const now = performance.now(), dt = Math.min(0.05, (now - clock) / 1000); clock = now;
+    const res = landmarker.detectForVideo(video, now);
+    estimateLight();
+    octx.clearRect(0, 0, ov.width, ov.height);
+    let sawL = false, sawR = false;
+    res.landmarks.forEach((lm, i) => {
+      let label = res.handedness[i][0].categoryName;
+      if (swapHands) label = label === "Left" ? "Right" : "Left";
+      const g = classify(lm);
+      const colour = label === "Left" ? "#4fd1c5" : "#f6ad55";
+      octx.strokeStyle = colour; octx.fillStyle = colour; octx.lineWidth = 2;
+      for (const [a, b] of links) { octx.beginPath(); octx.moveTo(lm[a].x * 640, lm[a].y * 480); octx.lineTo(lm[b].x * 640, lm[b].y * 480); octx.stroke(); }
+      if (label === "Left" && !sawL) { sawL = true; $("hudL").textContent = "Left hand: " + viewHand(lm, g); }
+      else if (label === "Right" && !sawR) { sawR = true; $("hudR").textContent = "Right hand: " + sculptHand(lm, g, dt); }
+    });
+    if (!sawL) { vPrev = vPrevG = vSm = null; $("hudL").textContent = "Left hand: not seen"; }
+    if (!sawR) { cur = null; cursor.style.display = "none"; $("hudR").textContent = "Right hand: not seen"; }
+  }
+  requestAnimationFrame(track);
+}
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  try {
+    $("status").textContent = "Loading hand model…";
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" },
+      runningMode: "VIDEO", numHands: 2
+    });
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: "user" } });
+    await video.play();
+    running = true; $('cam').classList.toggle('full', ar);
+    $("status").textContent = "Tracking. If left and right feel reversed, press Swap hands.";
+  } catch (e) {
+    $("status").textContent = "Could not start: " + (e.message || e) + ". Check camera permission and internet connection.";
+    $("start").disabled = false;
+  }
+};
+
+renderer.setAnimationLoop(() => {
+  shadow.position.set(mesh.position.x, mesh.position.y - 1.25 * mesh.scale.x, mesh.position.z);
+  shadow.scale.setScalar(mesh.scale.x);
+  renderer.render(scene, camera);
+});
+track();
+</script>
+</body>
+</html>
