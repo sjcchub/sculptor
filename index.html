@@ -28,6 +28,7 @@
   #cam.full{inset:0;width:100%;height:100%;aspect-ratio:auto;border-radius:0;z-index:0}
   #cam video,#cam canvas{position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1);object-fit:cover}
   #cursor{position:fixed;z-index:4;left:0;top:0;width:40px;height:40px;margin:-20px 0 0 -20px;border:3px solid var(--sculpt);border-radius:50%;pointer-events:none;display:none}
+  .tag{position:fixed;z-index:4;pointer-events:none;background:#0a1f5acc;color:#bfe8ff;border:1px solid #4aa3ff;border-radius:999px;padding:3px 10px;font-size:.8rem;white-space:nowrap;transform:translate(-50%,-100%);display:none}
   label{display:flex;gap:6px;align-items:center}
 </style>
 </head>
@@ -54,13 +55,13 @@
   <b class="s">Right hand (sculpt)</b><br>
   Point: hover cursor<br>
   Pinch: pull out &nbsp; Fist: push in<br>
-  Open palm: smooth &nbsp; Peace: paint
+  Open palm: smooth &nbsp; Peace: paint<br><b class="v">Physics mode</b>: both hands knock the clay around
 </div>
 
 <div id="tools" class="panel">
   <span id="swatches" style="display:flex;gap:8px"></span>
   <label>Brush <input id="brush" type="range" min="0.1" max="0.6" step="0.01" value="0.3"></label>
-  <button id="reset" class="alt">Reset clay</button><button id="arToggle" class="alt">AR view: on</button><button id="stl" class="alt">Export STL</button>
+  <button id="reset" class="alt">Reset clay</button><button id="arToggle" class="alt">AR view: on</button><button id="stl" class="alt">Export STL</button><button id="phys" class="alt">Physics: off</button>
 </div>
 
 <div id="cam"><video id="video" playsinline muted></video><canvas id="ov" width="640" height="480"></canvas></div>
@@ -155,6 +156,7 @@ $("stl").onclick = () => {
 let swapHands = true; // MediaPipe labels assume a mirrored image; flip if hands feel reversed
 $("swap").onclick = () => { swapHands = !swapHands; $("status").textContent = "Hands swapped. Left/right roles reversed."; };
 $("reset").onclick = () => {
+  if (physics) $("phys").click();
   geo.attributes.position.array.set(origPos);
   for (let i = 0; i < N; i++) base.toArray(colArr, i * 3);
   geo.attributes.position.needsUpdate = geo.attributes.color.needsUpdate = true;
@@ -180,6 +182,7 @@ function classify(lm) {
 /* ---------- view hand (left) ---------- */
 let vPrev = null, vPrevG = null, vSm = null;
 function viewHand(lm, g) {
+  if (physics) return "collider";
   const raw = { x: 1 - lm[9].x, y: lm[9].y };
   vSm = vSm ? { x: vSm.x + (raw.x - vSm.x) * 0.5, y: vSm.y + (raw.y - vSm.y) * 0.5 } : raw;
   const visH = 2 * camera.position.z * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
@@ -203,6 +206,7 @@ const modeInfo = {
   peace: ["Paint", null], point: ["Hover", "#ffffff"]
 };
 function sculptHand(lm, g, dt) {
+  if (physics) { cursor.style.display = "none"; return "collider"; }
   const useMid = g === "pinch", useMid2 = g === "fist" || g === "open";
   const p = useMid ? { x: (lm[4].x + lm[8].x) / 2, y: (lm[4].y + lm[8].y) / 2 } : useMid2 ? lm[9] : lm[8];
   const raw = toScreen(p);
@@ -261,6 +265,148 @@ function sculptHand(lm, g, dt) {
   return info[0];
 }
 
+/* ---------- ghost hands (translucent cobalt glass, fresnel rim) ---------- */
+const ghostMat = () => new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  uniforms: { uBase: { value: new THREE.Color("#1e4fff") }, uRim: { value: new THREE.Color("#7fe9ff") } },
+  vertexShader: `varying vec3 vN; varying vec3 vV;
+    void main(){ vN = normalize(normalMatrix * normal); vec4 mv = modelViewMatrix * vec4(position, 1.0); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `uniform vec3 uBase; uniform vec3 uRim; varying vec3 vN; varying vec3 vV;
+    void main(){ vec3 n = normalize(vN); if (!gl_FrontFacing) n = -n;
+      float f = pow(1.0 - clamp(dot(n, normalize(vV)), 0.0, 1.0), 2.4);
+      vec3 h = normalize(normalize(vec3(0.4, 0.8, 0.6)) + normalize(vV));
+      float sp = pow(max(dot(n, h), 0.0), 70.0);
+      float core = 0.35 + 0.25 * (1.0 - f);
+      gl_FragColor = vec4(uBase * core + uRim * f * 1.2 + vec3(sp), 0.28 + f * 0.6 + sp * 0.4); }`
+});
+const sphG = new THREE.SphereGeometry(1, 14, 10), cylG = new THREE.CylinderGeometry(1, 1, 1, 12, 1, true), capG = new THREE.CylinderGeometry(1, 1, 1, 24);
+const bones = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[9,10],[10,11],[11,12],[13,14],[14,15],[15,16],[17,18],[18,19],[19,20],[5,9],[9,13],[13,17],[0,17]];
+const rimCol = { pinch: "#ffb347", fist: "#ff6b6b", open: "#6bffb0", peace: "#c08cff", point: "#ffffff", other: "#7fe9ff" };
+const gname = { pinch: "Pinch", fist: "Fist", open: "Open palm", peace: "Peace", point: "Point", other: "Hand" };
+const ghosts = {}, plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), rc = new THREE.Raycaster();
+const tmp = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0), dir = new THREE.Vector3();
+
+function makeGhost(label) {
+  const mat = ghostMat(), group = new THREE.Group();
+  const joints = Array.from({ length: 21 }, () => new THREE.Mesh(sphG, mat));
+  const tubes = bones.map(() => new THREE.Mesh(cylG, mat));
+  const palmGeo = new THREE.BufferGeometry();
+  palmGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(18), 3));
+  palmGeo.setIndex([0,1,2, 0,2,3, 0,3,4, 0,4,5]);
+  const palm = new THREE.Mesh(palmGeo, mat); palm.frustumCulled = false;
+  const cap = new THREE.Mesh(capG, mat);   // flat cut at the wrist
+  group.add(...joints, ...tubes, palm, cap); group.visible = false; scene.add(group);
+  const tag = document.createElement("div"); tag.className = "tag"; document.body.appendChild(tag);
+  return ghosts[label] = { group, joints, tubes, palm, palmGeo, cap, mat, tag, has: false, seen: false, hs: 1,
+    P: Array.from({ length: 21 }, () => new THREE.Vector3()), V: Array.from({ length: 21 }, () => new THREE.Vector3()) };
+}
+
+function updateGhost(label, lm, g, dt, action) {
+  const G = ghosts[label] || makeGhost(label);
+  for (let i = 0; i < 21; i++) {
+    const s = toScreen(lm[i]);
+    rc.setFromCamera(new THREE.Vector2(s.x / innerWidth * 2 - 1, -(s.y / innerHeight) * 2 + 1), camera);
+    rc.ray.intersectPlane(plane, tmp);
+    tmp.z = THREE.MathUtils.clamp(-lm[i].z * 3.2, -0.6, 0.6);   // depth relative to the wrist
+    const P = G.P[i], V = G.V[i], px = P.x, py = P.y, pz = P.z;
+    if (G.has) { P.x += (tmp.x - px) * 0.6; P.y += (tmp.y - py) * 0.6; P.z += (tmp.z - pz) * 0.6;
+      V.x += ((P.x - px) / dt - V.x) * 0.5; V.y += ((P.y - py) / dt - V.y) * 0.5; V.z += ((P.z - pz) / dt - V.z) * 0.5; V.clampLength(0, 10); }
+    else { P.copy(tmp); V.set(0, 0, 0); }
+  }
+  G.has = G.seen = true; G.group.visible = true;
+  const hs = G.hs = G.P[0].distanceTo(G.P[9]), jr = hs * 0.075;
+  G.joints.forEach((m, i) => { m.position.copy(G.P[i]); m.scale.setScalar(i === 0 ? jr * 1.15 : i % 4 === 0 ? jr * 0.8 : jr * 0.95); });
+  bones.forEach(([a, b], k) => {
+    const t = G.tubes[k], A = G.P[a], B = G.P[b];
+    t.position.addVectors(A, B).multiplyScalar(0.5);
+    dir.subVectors(B, A); const len = dir.length();
+    t.quaternion.setFromUnitVectors(up, dir.divideScalar(len || 1)); t.scale.set(jr * 0.9, len, jr * 0.9);
+  });
+  const arr = G.palmGeo.attributes.position.array;
+  [0, 1, 5, 9, 13, 17].forEach((id, j) => G.P[id].toArray(arr, j * 3));
+  G.palmGeo.attributes.position.needsUpdate = true; G.palmGeo.computeVertexNormals(); G.palmGeo.computeBoundingSphere();
+  dir.subVectors(G.P[0], G.P[9]).normalize();
+  G.cap.position.copy(G.P[0]).addScaledVector(dir, hs * 0.03);
+  G.cap.quaternion.setFromUnitVectors(up, dir); G.cap.scale.set(hs * 0.2, hs * 0.05, hs * 0.2);
+  G.mat.uniforms.uRim.value.set(rimCol[g] || rimCol.other);
+  const s0 = toScreen(lm[9]);
+  G.tag.style.display = "block"; G.tag.style.left = s0.x + "px"; G.tag.style.top = (s0.y - hs * 60) + "px";
+  G.tag.textContent = label + " · " + gname[g] + " → " + (physics ? "hits the clay" : action);
+}
+
+/* ---------- physics: heavy clay blob ---------- */
+let physics = false, ball = null, bake = null, bounds = null;
+const squish = { a: 0, v: 0, n: new THREE.Vector3(0, 1, 0), dirty: false };
+const rot = new THREE.Quaternion(), tv = new THREE.Vector3(), nn = new THREE.Vector3();
+function computeBounds() {
+  const at = (x, y) => { rc.setFromCamera(new THREE.Vector2(x, y), camera); const o = new THREE.Vector3(); rc.ray.intersectPlane(plane, o); return o; };
+  const bl = at(-0.9, -0.8), tr = at(0.9, 0.95);
+  bounds = { l: bl.x, r: tr.x, floor: bl.y, top: tr.y };
+}
+$("phys").onclick = () => {
+  physics = !physics;
+  $("phys").textContent = "Physics: " + (physics ? "on" : "off");
+  if (physics) {
+    computeBounds();
+    mesh.scale.setScalar(Math.min(mesh.scale.x, 0.6));
+    bake = geo.attributes.position.array.slice();
+    let sum = 0; for (let i = 0; i < N; i++) sum += Math.hypot(bake[i * 3], bake[i * 3 + 1], bake[i * 3 + 2]);
+    ball = { R: Math.max(0.3, sum / N * mesh.scale.x), v: new THREE.Vector3(), w: new THREE.Vector3() };
+    mesh.position.z = 0; squish.a = squish.v = 0; cursor.style.display = "none";
+    $("status").textContent = "Physics on: sculpting is paused. Knock the clay around with either hand.";
+  } else if (bake) {
+    geo.attributes.position.array.set(bake); geo.attributes.position.needsUpdate = true; geo.computeVertexNormals();
+    mesh.position.set(0, 0, 0); ball = null;
+    $("status").textContent = "Physics off. Sculpt again; your shape was kept.";
+  }
+};
+function stepPhysics(dt) {
+  if (!physics || !ball) return;
+  dt = Math.min(dt, 0.033);
+  const p = mesh.position, v = ball.v, R = ball.R, e = 0.18;
+  const kick = (n, vn) => { if (vn < -0.4) { squish.v += Math.min(2.5, -vn * 0.7); squish.n.copy(n); } };
+  v.y -= 7 * dt; p.addScaledVector(v, dt);
+  if (p.y < bounds.floor + R) { p.y = bounds.floor + R; if (v.y < 0) { kick(nn.set(0, 1, 0), v.y); v.y = Math.abs(v.y) < 0.5 ? 0 : -v.y * e; } v.x *= Math.pow(0.35, dt); ball.w.z = -v.x / R * 0.9; }
+  if (p.x < bounds.l + R) { p.x = bounds.l + R; if (v.x < 0) { kick(nn.set(1, 0, 0), v.x); v.x *= -e; } }
+  if (p.x > bounds.r - R) { p.x = bounds.r - R; if (v.x > 0) { kick(nn.set(-1, 0, 0), -v.x); v.x *= -e; } }
+  if (p.y > bounds.top - R) { p.y = bounds.top - R; if (v.y > 0) { kick(nn.set(0, -1, 0), -v.y); v.y *= -e; } }
+  // hands are kinematic spheres on every joint; the ball soaks up part of each hit
+  for (const k in ghosts) {
+    const G = ghosts[k]; if (!G.group.visible) continue;
+    for (let i = 0; i < 21; i++) {
+      const hr = G.hs * (i === 0 ? 0.2 : (i === 5 || i === 9 || i === 13 || i === 17) ? 0.14 : 0.085), hp = G.P[i];
+      tv.set(p.x - hp.x, p.y - hp.y, 0);
+      const d = tv.length(), min = R + hr;
+      if (d < min && d > 1e-4) {
+        nn.copy(tv).divideScalar(d); p.addScaledVector(nn, Math.min(min - d, 0.2));
+        const rvx = v.x - G.V[i].x, rvy = v.y - G.V[i].y, vn = rvx * nn.x + rvy * nn.y;
+        if (vn < 0) {
+          const j = -1.2 * vn * 0.85; v.x += nn.x * j; v.y += nn.y * j;
+          ball.w.z += (nn.x * (rvy - vn * nn.y) - nn.y * (rvx - vn * nn.x)) * 0.35;
+          kick(nn, vn);
+        }
+      }
+    }
+  }
+  p.z = 0;
+  ball.w.multiplyScalar(Math.pow(0.5, dt));
+  if (ball.w.length() > 1e-4) { rot.setFromAxisAngle(tv.copy(ball.w).normalize(), ball.w.length() * dt); mesh.quaternion.premultiply(rot); }
+  // squish: damped spring flattens the clay along the last impact and bulges it sideways
+  squish.v += (-90 * squish.a - 9 * squish.v) * dt; squish.a = Math.min(0.32, Math.max(-0.08, squish.a + squish.v * dt));
+  const active = Math.abs(squish.a) > 0.002; if (!active) squish.a = 0;
+  if (active || squish.dirty) {
+    const arr = geo.attributes.position.array, a = squish.a, pb = 1 + a * 0.5;
+    const nl = tv.copy(squish.n).applyQuaternion(rot.copy(mesh.quaternion).invert());
+    for (let i = 0; i < N; i++) {
+      const x = bake[i * 3], y = bake[i * 3 + 1], z = bake[i * 3 + 2], al = x * nl.x + y * nl.y + z * nl.z;
+      arr[i * 3] = nl.x * al * (1 - a) + (x - nl.x * al) * pb;
+      arr[i * 3 + 1] = nl.y * al * (1 - a) + (y - nl.y * al) * pb;
+      arr[i * 3 + 2] = nl.z * al * (1 - a) + (z - nl.z * al) * pb;
+    }
+    geo.attributes.position.needsUpdate = true; geo.computeVertexNormals(); squish.dirty = active;
+  }
+}
+
 /* ---------- camera + tracking ---------- */
 const video = $("video"), ov = $("ov"), octx = ov.getContext("2d");
 let landmarker, running = false, lastT = -1, clock = performance.now();
@@ -287,16 +433,19 @@ function track() {
     estimateLight();
     octx.clearRect(0, 0, ov.width, ov.height);
     let sawL = false, sawR = false;
+    for (const k in ghosts) ghosts[k].seen = false;
     res.landmarks.forEach((lm, i) => {
       let label = res.handedness[i][0].categoryName;
       if (swapHands) label = label === "Left" ? "Right" : "Left";
       const g = classify(lm);
+      updateGhost(label, lm, g, dt, label === "Left" ? ({ pinch: "rotate", open: "move", fist: "zoom" }[g] || "idle") : ((modeInfo[g] || [])[0] || "idle"));
       const colour = label === "Left" ? "#4fd1c5" : "#f6ad55";
       octx.strokeStyle = colour; octx.fillStyle = colour; octx.lineWidth = 2;
       for (const [a, b] of links) { octx.beginPath(); octx.moveTo(lm[a].x * 640, lm[a].y * 480); octx.lineTo(lm[b].x * 640, lm[b].y * 480); octx.stroke(); }
       if (label === "Left" && !sawL) { sawL = true; $("hudL").textContent = "Left hand: " + viewHand(lm, g); }
       else if (label === "Right" && !sawR) { sawR = true; $("hudR").textContent = "Right hand: " + sculptHand(lm, g, dt); }
     });
+    for (const k in ghosts) { const G = ghosts[k]; if (!G.seen) { G.group.visible = false; G.tag.style.display = "none"; G.has = false; } }
     if (!sawL) { vPrev = vPrevG = vSm = null; $("hudL").textContent = "Left hand: not seen"; }
     if (!sawR) { cur = null; cursor.style.display = "none"; $("hudR").textContent = "Right hand: not seen"; }
   }
@@ -322,9 +471,12 @@ $("start").onclick = async () => {
   }
 };
 
+let lastFrame = performance.now();
 renderer.setAnimationLoop(() => {
-  shadow.position.set(mesh.position.x, mesh.position.y - 1.25 * mesh.scale.x, mesh.position.z);
-  shadow.scale.setScalar(mesh.scale.x);
+  const t = performance.now(), dt = (t - lastFrame) / 1000; lastFrame = t;
+  stepPhysics(dt);
+  if (physics && ball) { shadow.position.set(mesh.position.x, bounds.floor + 0.01, 0); shadow.scale.setScalar(ball.R); }
+  else { shadow.position.set(mesh.position.x, mesh.position.y - 1.25 * mesh.scale.x, mesh.position.z); shadow.scale.setScalar(mesh.scale.x); }
   renderer.render(scene, camera);
 });
 track();
